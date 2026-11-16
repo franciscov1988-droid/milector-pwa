@@ -7,7 +7,7 @@ import {
   createUserWithEmailAndPassword, signOut
 } from 'firebase/auth'
 import {
-  getFirestore, doc, setDoc, getDoc, collection, onSnapshot
+  getFirestore, doc, setDoc, getDoc, getDocs, collection, onSnapshot
 } from 'firebase/firestore'
 
 const CFG_KEY = 'milector_firebase_config'
@@ -98,4 +98,13 @@ export function watchLibrary(uid, cb) {
     snap.forEach((d) => items.push({ id: d.id, ...d.data() }))
     cb(items)
   }, () => { /* sin conexión: se ignora */ })
+}
+
+// Lectura puntual de todos los libros en la nube (para el botón Sincronizar).
+export async function cloudGetAllBooks(uid) {
+  const col = collection(dbfs, 'users', uid, 'books')
+  const snap = await getDocs(col)
+  const items = []
+  snap.forEach((d) => items.push({ id: d.id, ...d.data() }))
+  return items
 }

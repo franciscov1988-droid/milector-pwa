@@ -145,6 +145,27 @@ export default function App() {
     showToast('Sincronización desactivada (la lectura sigue funcionando)')
   }
 
+  // Sincronización MANUAL completa: sube lo local y baja la última posición de
+  // todos los libros (el botón "Sincronizar").
+  async function syncNow() {
+    if (!user || !FB.isCloudOn()) { setMenu(false); enableSync(); return }
+    setMenu(false); setBusy(true); setStatus('Sincronizando…')
+    try {
+      const r = await CLOUD.syncAll(user.uid, (fase, i, t) => setStatus(`${fase} ${i}/${t}…`))
+      const map = {}; for (const x of r.remotes) map[x.id] = x
+      setCloudMeta(map)
+      await reload()
+      showToast(r.pulled > 0 ? `Sincronizado · ${r.pulled} libro(s) actualizado(s)` : 'Sincronizado · todo al día')
+    } catch (e) { showToast('Error al sincronizar: ' + e.message) }
+    finally { setBusy(false); setStatus('') }
+  }
+
+  // Fuerza la subida de la posición del libro que se acaba de leer.
+  async function syncBookNow(bookId) {
+    if (!user || !FB.isCloudOn()) return
+    try { const b = await DB.getBook(bookId); if (b) await CLOUD.uploadBook(user.uid, b) } catch {}
+  }
+
   // --- Importar ---
   async function onPickEpubs(ev) {
     const files = [...(ev.target.files || [])]
@@ -306,6 +327,8 @@ export default function App() {
     e.prompt(); await e.userChoice; installEvt.current = null; setCanInstall(false)
   }
 
+  const synced = !!user && FB.isCloudOn()
+
   // --- Lector ---
   if (current) {
     return (
@@ -319,12 +342,12 @@ export default function App() {
         onRemoveHighlight={removeHighlight}
         onSaveMarker={saveMarker}
         onRemoveMarker={removeMarker}
-        onBack={() => { setCurrent(null); reload() }}
+        onSync={syncBookNow}
+        syncEnabled={synced}
+        onBack={() => { const id = current.book.id; setCurrent(null); reload(); syncBookNow(id) }}
       />
     )
   }
-
-  const synced = !!user && FB.isCloudOn()
 
   return (
     <div className="app" onClick={() => menu && setMenu(false)}>
@@ -332,7 +355,11 @@ export default function App() {
         <div className="brand"><div className="mark">📖</div><h1>Mi Lector</h1></div>
         <div className="spacer" />
         {busy && <span className="status"><span className="spinner" /> {status}</span>}
-        {!busy && synced && <span className="status" title={`Sincronizado · ${user.email}`}>☁️</span>}
+        {!busy && synced && (
+          <button className="sync-btn" onClick={syncNow} title="Sincronizar ahora">
+            <span className="sync-ic">🔄</span><span className="sync-label">Sincronizar</span>
+          </button>
+        )}
         <div className="menuwrap" onClick={(e) => e.stopPropagation()}>
           <button className="icon" onClick={() => setMenu((m) => !m)} title="Menú" style={{ fontSize: 22 }}>⋯</button>
           {menu && (

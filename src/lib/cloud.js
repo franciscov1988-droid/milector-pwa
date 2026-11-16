@@ -107,3 +107,23 @@ export async function uploadMissing(uid, remoteIds, onProgress) {
   }
   return uploaded
 }
+
+// Sincronización COMPLETA bidireccional (botón "Sincronizar"):
+//   1) baja todos los libros de la nube y aplica a los locales la última posición;
+//   2) sube todos los locales (ya fusionados) para dejar la nube al día.
+// Devuelve los remotos (para refrescar la biblioteca) y cuántos se actualizaron.
+export async function syncAll(uid, onProgress) {
+  onProgress?.('Descargando', 0, 1)
+  const remotes = await FB.cloudGetAllBooks(uid)
+  let pulled = 0
+  for (const r of remotes) {
+    try { if (await applyRemoteBook(r)) pulled++ } catch {}
+  }
+  const locals = await DB.getAllBooks()
+  let i = 0
+  for (const b of locals) {
+    onProgress?.('Subiendo', ++i, locals.length)
+    try { await uploadBook(uid, b) } catch {}
+  }
+  return { remotes, pulled, localCount: locals.length }
+}

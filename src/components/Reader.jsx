@@ -27,7 +27,8 @@ const MARKER_COLOR = '#E11D48' // rojo del señalador (distinto de los subrayado
 
 export default function Reader({
   buffer, book, onSaveProgress, onAddBookmark, onRemoveBookmark,
-  onSaveHighlight, onRemoveHighlight, onSaveMarker, onRemoveMarker, onBack
+  onSaveHighlight, onRemoveHighlight, onSaveMarker, onRemoveMarker,
+  onSync, syncEnabled, onBack
 }) {
   const bookId = book.id
   const progress = book.progress
@@ -59,8 +60,18 @@ export default function Reader({
   const [markMode, setMarkMode] = useState(false)   // modo "colocar señalador"
   const [activeMarker, setActiveMarker] = useState(null)
   const [uiVisible, setUiVisible] = useState(true)  // barras visibles (modo inmersivo al ocultarlas)
+  const [syncState, setSyncState] = useState('idle') // idle | doing | done
   const toggleUiRef = useRef(() => {})
   toggleUiRef.current = () => setUiVisible((v) => !v)
+
+  async function doSyncNow() {
+    flushSave()
+    if (!onSync) return
+    setSyncState('doing')
+    try { await onSync(bookId) } catch {}
+    setSyncState('done')
+    setTimeout(() => setSyncState('idle'), 1600)
+  }
 
   useEffect(() => { hlRef.current = book.highlights || [] }, [book.highlights])
   useEffect(() => { markersRef.current = book.markers || [] }, [book.markers])
@@ -324,6 +335,12 @@ export default function Reader({
       )}
 
       <div className={`rfoot ${uiVisible ? '' : 'hidden'}`}>
+        {syncEnabled && (
+          <button className="icon foot-sync" onClick={doSyncNow}
+            title="Sincronizar posición" disabled={syncState === 'doing'}>
+            {syncState === 'done' ? '✓' : (syncState === 'doing' ? '…' : '🔄')}
+          </button>
+        )}
         <span>{Math.round(pos.percent)}%</span>
         <input type="range" min="0" max="100" value={Math.round(pos.percent)}
           onChange={(e) => seekPercent(rendRef.current, bookRef.current, Number(e.target.value))} />
