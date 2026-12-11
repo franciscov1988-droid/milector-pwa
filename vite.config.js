@@ -14,10 +14,10 @@ export default defineConfig({
       manifest: {
         name: 'Mi Lector',
         short_name: 'Mi Lector',
-        description: 'Lector de EPUB offline, instalable, con sincronización en Google Drive.',
+        description: 'Lector de EPUB offline, instalable, con sincronización de tu última página.',
         lang: 'es',
-        theme_color: '#4F46E5',
-        background_color: '#f6f5f3',
+        theme_color: '#FFFFFF',
+        background_color: '#FFFFFF',
         display: 'standalone',
         orientation: 'any',
         start_url: './',

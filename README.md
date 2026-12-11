@@ -76,7 +76,12 @@ service cloud.firestore {
 
 Listo. A partir de ahí:
 - Lo que lees se guarda solo; al abrir el mismo libro en otro dispositivo, saltas a tu
-  última página.
+  última página. Gana la página **más reciente** que leíste (no la de mayor %), y se
+  guarda la ubicación exacta del texto, así que cae bien aunque las pantallas sean de
+  distinto tamaño.
+- Si tenías el libro abierto en un equipo y avanzaste en otro, aparece un aviso
+  «Leíste hasta el X% en otro dispositivo» con el botón **Ir allí**.
+- Sin internet, la página se guarda en el equipo y se sube sola al volver la conexión.
 - Un ☁️ en la barra indica que la sincronización está activa.
 - Para leer un libro en otro dispositivo, agrégalo ahí también (el mismo archivo) o
   pásalo con el respaldo JSON. Tu progreso ya estará guardado y se aplicará solo.
@@ -95,8 +100,8 @@ biblioteca con **⋯ → Exportar / Restaurar respaldo (JSON)**.
 - El `firebaseConfig` es información pública (así lo diseña Firebase); no es un
   secreto. Las reglas de seguridad son las que protegen tus datos.
 - Cada libro se identifica por el hash del archivo, así que el mismo EPUB en varios
-  dispositivos comparte progreso. Para que empaten, deja que un dispositivo lo suba y
-  en los demás ábrelo desde la biblioteca (se descarga solo).
+  dispositivos comparte progreso. Si en otro equipo tienes otra copia del mismo libro
+  (mismo título y autor, pero otro archivo), también comparte la última página.
 - Plan gratuito de Firebase (Spark): suficiente para uso personal (Firestore 1 GB, de
   sobra para el progreso de miles de libros). No se usa Storage, así que no te pide
   tarjeta.

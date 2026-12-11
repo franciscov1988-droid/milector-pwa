@@ -7,6 +7,7 @@ import { downloadBackup, importBackupFile } from './lib/backup.js'
 import { makeThumbDataUrl, dataUrlToBlob } from './lib/coverUtil.js'
 import Library from './components/Library.jsx'
 import Reader from './components/Reader.jsx'
+import Icon from './components/Icons.jsx'
 
 const hiddenInput = { position: 'absolute', width: 1, height: 1, padding: 0, margin: -1, overflow: 'hidden', clip: 'rect(0 0 0 0)', border: 0, opacity: 0 }
 
@@ -48,14 +49,18 @@ export default function App() {
   // para que el % aparezca al instante aunque no hayas reabierto el libro.
   const books = useMemo(() => {
     const byId = new Map()
+    const localKeys = new Set()
     for (const b of localBooks) {
       const r = cloudMeta[b.id]
-      byId.set(b.id, { ...b, cloudOnly: false, progress: CLOUD.bestProgress(b.progress, r?.progress), coverThumb: r?.coverThumb || null })
+      const k = CLOUD.titleKey(b); if (k) localKeys.add(k)
+      byId.set(b.id, { ...b, cloudOnly: false, progress: CLOUD.newerProgress(b.progress, CLOUD.bestRemoteFor(b, cloudMeta)), coverThumb: r?.coverThumb || null })
     }
     for (const id of Object.keys(cloudMeta)) {
       if (!byId.has(id)) {
         const r = cloudMeta[id]
-        byId.set(id, { id, title: r.title || 'Libro', author: r.author || '', progress: r.progress || null, bookmarks: r.bookmarks || [], lastOpenedAt: 0, cloudOnly: true, coverThumb: r.coverThumb || null })
+        // Otra copia de un libro que ya tienes aquí: no se muestra repetido.
+        const k = CLOUD.titleKey(r); if (k && localKeys.has(k)) continue
+        byId.set(id, { id, title: r.title || 'Libro', author: r.author || '', progress: CLOUD.remoteProgressOf(r), bookmarks: r.bookmarks || [], lastOpenedAt: 0, cloudOnly: true, coverThumb: r.coverThumb || null })
       }
     }
     return [...byId.values()].sort((a, b) => {
@@ -85,9 +90,9 @@ export default function App() {
     stopLibraryListener()
     unsubLib.current = FB.watchLibrary(uid, async (items) => {
       // Aplica progreso remoto al local y refresca
-      for (const r of items) { try { await CLOUD.applyRemoteBook(r) } catch {} }
       const map = {}
       for (const r of items) map[r.id] = r
+      await applyCloud(map)
       setCloudMeta(map)
       await reload()
       // Primera vez: sube los libros locales que falten en la nube
@@ -99,6 +104,46 @@ export default function App() {
       }
     })
   }
+
+  // Aplica a los libros de este equipo la posición más reciente de la nube
+  // (de su propio documento o de otra copia del mismo libro).
+  async function applyCloud(map) {
+    for (const r of Object.values(map)) { try { await CLOUD.applyRemoteBook(r) } catch {} }
+    try {
+      for (const b of await DB.getAllBooks()) {
+        const best = CLOUD.bestRemoteFor(b, map)
+        if (best && CLOUD.newerProgress(b.progress, best) === best && best !== b.progress) {
+          b.progress = best
+          await DB.putBook(b)
+        }
+      }
+    } catch {}
+  }
+
+  // Al volver a la app (por ejemplo, del teléfono en segundo plano), pide a la nube
+  // la última posición en vez de esperar a que la conexión en vivo se reponga.
+  const userRef = useRef(null)
+  userRef.current = user
+  useEffect(() => {
+    let last = 0
+    async function refresh() {
+      const u = userRef.current
+      if (!u || !FB.isCloudOn() || Date.now() - last < 4000) return
+      last = Date.now()
+      try {
+        const remotes = await FB.cloudGetAllBooks(u.uid, 8000)
+        const map = {}; for (const x of remotes) map[x.id] = x
+        await applyCloud(map)
+        setCloudMeta(map)
+        await reload()
+      } catch { /* sin conexión */ }
+    }
+    const onVis = () => { if (document.visibilityState === 'visible') refresh() }
+    document.addEventListener('visibilitychange', onVis)
+    window.addEventListener('online', refresh)
+    return () => { document.removeEventListener('visibilitychange', onVis); window.removeEventListener('online', refresh) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   useEffect(() => {
     const onBip = (e) => { e.preventDefault(); installEvt.current = e; setCanInstall(true) }
@@ -153,6 +198,7 @@ export default function App() {
     try {
       const r = await CLOUD.syncAll(user.uid, (fase, i, t) => setStatus(`${fase} ${i}/${t}…`))
       const map = {}; for (const x of r.remotes) map[x.id] = x
+      await applyCloud(map)
       setCloudMeta(map)
       await reload()
       showToast(r.pulled > 0 ? `Sincronizado · ${r.pulled} libro(s) actualizado(s)` : 'Sincronizado · todo al día')
@@ -196,11 +242,17 @@ export default function App() {
     try {
       // Traer el progreso más reciente desde Firestore (la última página de otro equipo)
       if (user && FB.isCloudOn()) {
+        setStatus('Buscando tu última página…')
+        let remote = null
+        try { remote = await FB.cloudGetBook(user.uid, book.id) } catch { /* sin conexión: usamos lo local */ }
         try {
-          setStatus('Buscando tu última página…')
-          const remote = await FB.cloudGetBook(user.uid, book.id)
-          if (remote) await CLOUD.applyRemoteBook({ id: book.id, ...remote })
-        } catch { /* sin conexión: usamos lo local */ }
+          const local = await DB.getBook(book.id)
+          const best = local && CLOUD.bestRemoteFor(local, cloudMeta, remote)
+          if (best && CLOUD.newerProgress(local.progress, best) === best && best !== local.progress) {
+            local.progress = best
+            await DB.putBook(local)
+          }
+        } catch {}
       }
       const fresh = await DB.getBook(book.id)
       const ab = await DB.getEpub(book.id)
@@ -243,7 +295,7 @@ export default function App() {
   // --- Progreso / marcadores ---
   async function saveProgress(bookId, prog) {
     const b = await DB.getBook(bookId); if (!b) return
-    b.progress = { ...prog, updatedAt: Date.now() }
+    b.progress = { updatedAt: Date.now(), ...prog, device: CLOUD.deviceId(), bookId }
     await DB.putBook(b)
     setLocalBooks((prev) => prev.map((x) => (x.id === bookId ? b : x)))
     if (user && FB.isCloudOn()) { try { await CLOUD.pushProgress(user.uid, b) } catch {} }
@@ -344,6 +396,7 @@ export default function App() {
         onRemoveMarker={removeMarker}
         onSync={syncBookNow}
         syncEnabled={synced}
+        remoteProgress={synced ? CLOUD.bestRemoteFor(current.book, cloudMeta) : null}
         onBack={() => { const id = current.book.id; setCurrent(null); reload(); syncBookNow(id) }}
       />
     )
@@ -352,25 +405,26 @@ export default function App() {
   return (
     <div className="app" onClick={() => menu && setMenu(false)}>
       <div className="topbar">
-        <div className="brand"><div className="mark">📖</div><h1>Mi Lector</h1></div>
+        <h1 className="apptitle">Mi Lector</h1>
         <div className="spacer" />
-        {busy && <span className="status"><span className="spinner" /> {status}</span>}
+        {busy && <span className="status"><span className="spinner" /> <span className="status-txt">{status}</span></span>}
         {!busy && synced && (
-          <button className="sync-btn" onClick={syncNow} title="Sincronizar ahora">
-            <span className="sync-ic">🔄</span><span className="sync-label">Sincronizar</span>
-          </button>
+          <button className="icon" onClick={syncNow} title="Sincronizar ahora"><Icon name="sync" /></button>
+        )}
+        {!busy && !synced && (
+          <button className="icon muted" onClick={enableSync} title="Activar sincronización"><Icon name="cloud" /></button>
         )}
         <div className="menuwrap" onClick={(e) => e.stopPropagation()}>
-          <button className="icon" onClick={() => setMenu((m) => !m)} title="Menú" style={{ fontSize: 22 }}>⋯</button>
+          <button className="icon" onClick={() => setMenu((m) => !m)} title="Menú"><Icon name="more" /></button>
           {menu && (
             <div className="menu">
-              {canInstall && <><button onClick={doInstall}>⬇️ Instalar app</button><div className="sep" /></>}
+              {canInstall && <><button onClick={doInstall}>Instalar app</button><div className="sep" /></>}
               {!synced
-                ? <button onClick={enableSync}>☁️ Activar sincronización</button>
-                : <button onClick={disableSync}>🔌 Desactivar sincronización</button>}
+                ? <button onClick={enableSync}>Activar sincronización</button>
+                : <button onClick={disableSync}>Desactivar sincronización</button>}
               <div className="sep" />
-              <button onClick={() => { setMenu(false); setBackupModal(true) }}>💾 Exportar respaldo (JSON)</button>
-              <button onClick={() => { setMenu(false); importInput.current?.click() }}>📥 Restaurar respaldo (JSON)</button>
+              <button onClick={() => { setMenu(false); setBackupModal(true) }}>Exportar respaldo (JSON)</button>
+              <button onClick={() => { setMenu(false); importInput.current?.click() }}>Restaurar respaldo (JSON)</button>
             </div>
           )}
         </div>
@@ -378,7 +432,7 @@ export default function App() {
 
       <div className="content"><Library books={books} coverVer={coverVer} onOpen={openBook} onDelete={deleteBook} onChangeCover={changeCover} /></div>
 
-      <button className="fab" onClick={() => fileInput.current?.click()}>＋ Agregar EPUB</button>
+      <button className="fab" onClick={() => fileInput.current?.click()}><Icon name="plus" size={20} stroke={2.2} /> Agregar</button>
 
       <input ref={fileInput} type="file" accept=".epub,application/epub+zip" multiple style={hiddenInput} onChange={onPickEpubs} />
       <input ref={importInput} type="file" accept="application/json,.json" style={hiddenInput} onChange={onPickBackup} />
@@ -390,8 +444,8 @@ export default function App() {
             <h3>Exportar respaldo</h3>
             <p>Guarda un archivo <b>.json</b> con tus libros, progreso y marcadores. Elige qué incluir:</p>
             <div className="opt">
-              <button onClick={() => exportAll(true)}>📚 Todo (libros + progreso)</button>
-              <button className="ghost" onClick={() => exportAll(false)}>⚡ Solo datos (progreso y marcadores)</button>
+              <button onClick={() => exportAll(true)}>Todo (libros + progreso)</button>
+              <button className="ghost" onClick={() => exportAll(false)}>Solo datos (progreso y marcadores)</button>
             </div>
             <button className="ghost close btn-full" onClick={() => setBackupModal(false)}>Cancelar</button>
           </div>

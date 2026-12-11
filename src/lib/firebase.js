@@ -7,7 +7,8 @@ import {
   createUserWithEmailAndPassword, signOut
 } from 'firebase/auth'
 import {
-  getFirestore, doc, setDoc, getDoc, getDocs, collection, onSnapshot
+  getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
+  doc, setDoc, getDoc, getDocs, collection, onSnapshot
 } from 'firebase/firestore'
 
 const CFG_KEY = 'milector_firebase_config'
@@ -59,7 +60,13 @@ export function initFirebase() {
   if (!cfg) return false
   app = initializeApp(cfg)
   auth = getAuth(app)
-  dbfs = getFirestore(app)
+  // Caché persistente: si guardas tu página sin internet (o cierras la app justo
+  // después), el cambio queda en cola en el equipo y se sube al volver la conexión.
+  try {
+    dbfs = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) })
+  } catch {
+    dbfs = getFirestore(app)
+  }
   return true
 }
 
@@ -84,8 +91,11 @@ export function currentUser() { return auth?.currentUser || null }
 // --- Firestore: un documento por libro, bajo users/{uid}/books/{bookId} ---
 function bookDoc(uid, bookId) { return doc(dbfs, 'users', uid, 'books', bookId) }
 
-export async function cloudGetBook(uid, bookId) {
-  const snap = await getDoc(bookDoc(uid, bookId))
+function withTimeout(promise, ms) {
+  return Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))])
+}
+export async function cloudGetBook(uid, bookId, ms = 4000) {
+  const snap = await withTimeout(getDoc(bookDoc(uid, bookId)), ms)
   return snap.exists() ? snap.data() : null
 }
 export async function cloudSetBookMeta(uid, bookId, data) {
@@ -101,9 +111,9 @@ export function watchLibrary(uid, cb) {
 }
 
 // Lectura puntual de todos los libros en la nube (para el botón Sincronizar).
-export async function cloudGetAllBooks(uid) {
+export async function cloudGetAllBooks(uid, ms = 15000) {
   const col = collection(dbfs, 'users', uid, 'books')
-  const snap = await getDocs(col)
+  const snap = await withTimeout(getDocs(col), ms)
   const items = []
   snap.forEach((d) => items.push({ id: d.id, ...d.data() }))
   return items

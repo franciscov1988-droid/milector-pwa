@@ -20,7 +20,7 @@ export default function BookCover({ book, badge, ver }) {
       {src ? <img src={src} alt={cleanTitle(book.title)} loading="lazy" /> : (
         <>
           <div className="spine" />
-          <div className="ct"><div className="t">{cleanTitle(book.title)}</div><div className="glyph">📖</div></div>
+          <div className="ct"><div className="t">{cleanTitle(book.title)}</div></div>
         </>
       )}
       {badge != null && badge > 0 && <div className="badge">{Math.round(badge)}%</div>}

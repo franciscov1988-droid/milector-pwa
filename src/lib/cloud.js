@@ -17,6 +17,7 @@ export async function uploadBook(uid, book) {
     markers: book.markers || [],
     updatedAt: Date.now()
   }
+  if (book.progress) data.progressByDevice = { [deviceId()]: book.progress }
   try {
     const cv = await DB.getCover(book.id)
     if (cv) data.coverThumb = await makeThumbDataUrl(cv)
@@ -30,12 +31,17 @@ export async function pushCover(uid, bookId, dataUrl) {
 }
 
 export async function pushProgress(uid, book) {
-  await FB.cloudSetBookMeta(uid, book.id, {
+  const prog = book.progress || null
+  const data = {
     title: book.title || 'Libro',
     author: book.author || '',
-    progress: book.progress || null,
+    progress: prog,
     updatedAt: Date.now()
-  })
+  }
+  // Cada dispositivo escribe además en su propia casilla: así una escritura vieja
+  // (por ejemplo, una que quedó en cola sin internet) nunca borra la de otro equipo.
+  if (prog) data.progressByDevice = { [deviceId()]: prog }
+  await FB.cloudSetBookMeta(uid, book.id, data)
 }
 
 export async function pushBookmarks(uid, book) {
@@ -50,26 +56,79 @@ export async function pushMarkers(uid, book) {
   await FB.cloudSetBookMeta(uid, book.id, { markers: book.markers || [], updatedAt: Date.now() })
 }
 
-// Devuelve el progreso "más avanzado" entre dos (gana mayor % y, si empatan, el más reciente).
-export function bestProgress(a, b) {
-  if (!a) return b || null
-  if (!b) return a
-  const pa = a.percent || 0, pb = b.percent || 0
-  if (pb > pa) return b
-  if (pb < pa) return a
-  return (b.updatedAt || 0) >= (a.updatedAt || 0) ? b : a
+// Identificador de este dispositivo (para no avisarte de tus propios cambios).
+const DEVICE_KEY = 'milector_device_id'
+export function deviceId() {
+  let id = localStorage.getItem(DEVICE_KEY)
+  if (!id) {
+    id = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now()).replace(/-/g, '').slice(0, 16)
+    localStorage.setItem(DEVICE_KEY, id)
+  }
+  return id
 }
 
-// Aplica un libro remoto (de Firestore) sobre el local: progreso más avanzado gana,
+// Devuelve la posición MÁS RECIENTE entre dos (la última página que leíste, en
+// cualquier dispositivo). Antes ganaba el porcentaje más alto, y eso impedía que
+// llegara la página nueva cuando el otro equipo calculaba el % de otra forma o
+// cuando retrocedías en el libro.
+export function newerProgress(a, b) {
+  if (!a) return b || null
+  if (!b) return a
+  return (b.updatedAt || 0) > (a.updatedAt || 0) ? b : a
+}
+// Se mantiene el nombre anterior por compatibilidad.
+export const bestProgress = newerProgress
+
+// Posición más reciente guardada en un documento de la nube (todas las casillas).
+export function remoteProgressOf(remote) {
+  if (!remote) return null
+  let best = remote.progress || null
+  for (const p of Object.values(remote.progressByDevice || {})) best = newerProgress(best, p)
+  return best
+}
+
+// Clave para reconocer el mismo libro aunque el archivo no sea idéntico byte a byte
+// (otra descarga u otra conversión del mismo EPUB da otro hash).
+function norm(t) {
+  return String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/\.epub$/, '').replace(/[_\W]+/g, ' ').trim()
+}
+export function titleKey(book) {
+  const t = norm(book?.title)
+  if (!t || t.length < 3 || t === 'libro') return null
+  return t + '|' + norm(book?.author)
+}
+
+// La posición más reciente de un libro en la nube: la de su propio documento y la
+// de otras copias del mismo libro (mismo título y autor). Si viene de otra copia, se
+// marca con fromOtherCopy para no usar su CFI (las ubicaciones exactas pueden variar).
+export function bestRemoteFor(book, cloudMap, extraRemote) {
+  let best = null
+  const key = titleKey(book)
+  const consider = (r) => {
+    if (!r) return
+    const p = remoteProgressOf(r)
+    if (!p) return
+    const same = r.id === book.id
+    const cand = same ? p : { ...p, fromOtherCopy: true }
+    best = newerProgress(best, cand)
+  }
+  for (const r of Object.values(cloudMap || {})) {
+    if (r.id === book.id || (key && titleKey(r) === key)) consider(r)
+  }
+  if (extraRemote) consider({ ...extraRemote, id: book.id })
+  return best
+}
+
+// Aplica un libro remoto (de Firestore) sobre el local: la posición más reciente gana,
 // marcadores por unión. Solo afecta libros que ya existen en este dispositivo.
 export async function applyRemoteBook(remote) {
   const local = await DB.getBook(remote.id)
   if (!local) return false
   let changed = false
 
-  const rp = remote.progress, lp = local.progress
-  const best = bestProgress(lp, rp)
-  if (rp && best === rp && best !== lp) { local.progress = rp; changed = true }
+  const rp = remoteProgressOf(remote), lp = local.progress
+  if (rp && newerProgress(lp, rp) === rp && rp !== lp) { local.progress = rp; changed = true }
 
   // Portada: si llegó una miniatura y aquí no hay portada, guardarla.
   if (remote.coverThumb) {
