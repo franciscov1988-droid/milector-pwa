@@ -22,6 +22,7 @@ export default function App() {
   const [toast, setToast] = useState('')
   const [menu, setMenu] = useState(false)
   const [backupModal, setBackupModal] = useState(false)
+  const [delAsk, setDelAsk] = useState(null)        // libro que se va a eliminar
 
   // Firebase / sesión
   const [user, setUser] = useState(null)
@@ -58,6 +59,8 @@ export default function App() {
     for (const id of Object.keys(cloudMeta)) {
       if (!byId.has(id)) {
         const r = cloudMeta[id]
+        // Libro eliminado (en este u otro equipo): no se muestra.
+        if (r.deleted || CLOUD.isPendingDeleted(r)) continue
         // Otra copia de un libro que ya tienes aquí: no se muestra repetido.
         const k = CLOUD.titleKey(r); if (k && localKeys.has(k)) continue
         byId.set(id, { id, title: r.title || 'Libro', author: r.author || '', progress: CLOUD.remoteProgressOf(r), bookmarks: r.bookmarks || [], lastOpenedAt: 0, cloudOnly: true, coverThumb: r.coverThumb || null })
@@ -92,9 +95,10 @@ export default function App() {
       // Aplica progreso remoto al local y refresca
       const map = {}
       for (const r of items) map[r.id] = r
-      await applyCloud(map)
+      await applyCloud(map, uid)
       setCloudMeta(map)
       await reload()
+      if (CLOUD.pendingDeletes().length) CLOUD.flushPendingDeletes(uid, map)
       // Primera vez: sube los libros locales que falten en la nube
       if (firstSnap.current) {
         firstSnap.current = false
@@ -107,7 +111,12 @@ export default function App() {
 
   // Aplica a los libros de este equipo la posición más reciente de la nube
   // (de su propio documento o de otra copia del mismo libro).
-  async function applyCloud(map) {
+  async function applyCloud(map, uid) {
+    // Primero los borrados hechos en otros equipos.
+    try {
+      const { removed } = await CLOUD.applyDeletions(uid, map)
+      if (removed.length) onRemovedElsewhere(removed)
+    } catch {}
     for (const r of Object.values(map)) { try { await CLOUD.applyRemoteBook(r) } catch {} }
     try {
       for (const b of await DB.getAllBooks()) {
@@ -118,6 +127,21 @@ export default function App() {
         }
       }
     } catch {}
+  }
+
+  // Si el libro abierto se eliminó desde otro equipo, se cierra el lector.
+  const currentRef = useRef(null)
+  currentRef.current = current
+  function onRemovedElsewhere(removed) {
+    const open = currentRef.current?.book
+    if (open && removed.some((b) => b.id === open.id)) {
+      setCurrent(null)
+      showToast(`“${open.title}” se eliminó desde otro equipo`)
+    } else if (removed.length === 1) {
+      showToast(`“${removed[0].title}” se eliminó desde otro equipo`)
+    } else {
+      showToast(`${removed.length} libros se eliminaron desde otro equipo`)
+    }
   }
 
   // Al volver a la app (por ejemplo, del teléfono en segundo plano), pide a la nube
@@ -133,9 +157,10 @@ export default function App() {
       try {
         const remotes = await FB.cloudGetAllBooks(u.uid, 8000)
         const map = {}; for (const x of remotes) map[x.id] = x
-        await applyCloud(map)
+        await applyCloud(map, u.uid)
         setCloudMeta(map)
         await reload()
+        if (CLOUD.pendingDeletes().length) CLOUD.flushPendingDeletes(u.uid, map)
       } catch { /* sin conexión */ }
     }
     const onVis = () => { if (document.visibilityState === 'visible') refresh() }
@@ -198,7 +223,8 @@ export default function App() {
     try {
       const r = await CLOUD.syncAll(user.uid, (fase, i, t) => setStatus(`${fase} ${i}/${t}…`))
       const map = {}; for (const x of r.remotes) map[x.id] = x
-      await applyCloud(map)
+      if (r.removed?.length) onRemovedElsewhere(r.removed)
+      await applyCloud(map, user.uid)
       setCloudMeta(map)
       await reload()
       showToast(r.pulled > 0 ? `Sincronizado · ${r.pulled} libro(s) actualizado(s)` : 'Sincronizado · todo al día')
@@ -221,11 +247,13 @@ export default function App() {
     try {
       let n = 0; const added = []
       for (const f of files) { setStatus(`Importando ${++n}/${files.length}…`); added.push(await importEpubFile(f)) }
+      // Volver a agregar un libro eliminado lo recupera (también en la nube).
+      for (const bk of added) if (bk) CLOUD.dropPendingFor(bk)
       await reload()
       showToast(files.length > 1 ? `${files.length} libros agregados` : 'Libro agregado')
       if (user && FB.isCloudOn()) {
         setStatus('Respaldando en la nube…')
-        for (const bk of added) if (bk) { try { await CLOUD.uploadBook(user.uid, bk) } catch {} }
+        for (const bk of added) if (bk) { try { await CLOUD.uploadBook(user.uid, bk, { revive: !!cloudMeta[bk.id]?.deleted }) } catch {} }
       }
     } catch (e) { showToast('Error al importar: ' + e.message) }
     finally { setBusy(false); setStatus('') }
@@ -265,9 +293,32 @@ export default function App() {
     finally { setBusy(false); setStatus('') }
   }
 
-  async function deleteBook(book) {
-    if (!window.confirm(`¿Eliminar “${book.title}” de este dispositivo? (No se borra de la nube.)`)) return
-    await DB.deleteBookAll(book.id); await reload(); showToast('Libro eliminado de este dispositivo')
+  // --- Eliminar libros ---
+  function deleteBook(book) { setDelAsk(book) }
+
+  // Elimina el libro (y sus copias con el mismo título y autor) en este equipo y
+  // deja la marca de borrado en la nube para que se quite en los demás equipos.
+  async function deleteEverywhere(book) {
+    setDelAsk(null)
+    const ids = CLOUD.sameBookIds(book, localBooks, cloudMeta)
+    const entry = { ids, key: CLOUD.titleKey(book), title: book.title || 'Libro', author: book.author || '', deletedAt: Date.now() }
+    CLOUD.addPendingDelete(entry)
+    for (const id of ids) { try { await DB.deleteBookAll(id) } catch {} }
+    await reload()
+    if (user && FB.isCloudOn()) {
+      CLOUD.flushPendingDeletes(user.uid, cloudMeta)
+      showToast(navigator.onLine === false
+        ? 'Libro eliminado · se borrará en tus otros equipos al volver la conexión'
+        : 'Libro eliminado en todos tus equipos')
+    } else {
+      showToast('Libro eliminado · se borrará en tus otros equipos cuando actives la sincronización')
+    }
+  }
+
+  // Solo en este equipo: el libro sigue en tu nube y en tus otros equipos.
+  async function deleteHereOnly(book) {
+    setDelAsk(null)
+    await DB.deleteBookAll(book.id); await reload(); showToast('Libro quitado de este equipo')
   }
 
   // --- Portadas ---
@@ -483,6 +534,30 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {delAsk && (() => {
+        const copies = CLOUD.sameBookIds(delAsk, localBooks, cloudMeta).length - 1
+        return (
+          <div className="modal-bg" onClick={() => setDelAsk(null)}>
+            <div className="modal" onClick={(e) => e.stopPropagation()}>
+              <h3>Eliminar libro</h3>
+              <p>¿Eliminar <b>“{delAsk.title}”</b> de tu biblioteca? Se borran también su progreso,
+                marcadores, subrayados y notas{synced ? ', aquí y en todos tus equipos al sincronizar' : ''}.
+                {copies > 0 && <> También se quitará{copies > 1 ? 'n' : ''} {copies} copia{copies > 1 ? 's' : ''} del mismo libro.</>}
+                {!synced && <> Tus otros equipos lo borrarán cuando actives la sincronización.</>}</p>
+              <div className="opt">
+                <button className="btn-full btn-del" onClick={() => deleteEverywhere(delAsk)}>
+                  <Icon name="trash" size={17} /> {synced ? 'Eliminar en todos mis equipos' : 'Eliminar'}
+                </button>
+                {!delAsk.cloudOnly && synced && (
+                  <button className="ghost btn-full" onClick={() => deleteHereOnly(delAsk)}>Quitar solo de este equipo</button>
+                )}
+              </div>
+              <button className="ghost close btn-full" onClick={() => setDelAsk(null)}>Cancelar</button>
+            </div>
+          </div>
+        )
+      })()}
 
       {toast && <div className="toast">{toast}</div>}
     </div>

@@ -83,6 +83,12 @@ Listo. A partir de ahí:
   «Leíste hasta el X% en otro dispositivo» con el botón **Ir allí**.
 - Sin internet, la página se guarda en el equipo y se sube sola al volver la conexión.
 - Un ☁️ en la barra indica que la sincronización está activa.
+- Para eliminar un libro, toca **⋯** junto al libro → **Eliminar libro** → **Eliminar en
+  todos mis equipos**. Se borra aquí (archivo, portada, progreso, marcadores y notas) y
+  los demás equipos lo quitan al sincronizar; no vuelve a aparecer aunque otro equipo lo
+  tuviera. En la nube queda solo una marca con el título y el autor. Si más adelante lo
+  agregas de nuevo, vuelve a sincronizarse. **Quitar solo de este equipo** lo deja en
+  la nube y en tus otros equipos.
 - Para leer un libro en otro dispositivo, agrégalo ahí también (el mismo archivo) o
   pásalo con el respaldo JSON. Tu progreso ya estará guardado y se aplicará solo.
 

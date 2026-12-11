@@ -80,7 +80,7 @@ export default function Library({ books, coverVer, onOpen, onDelete, onChangeCov
               {menuFor === b.id && (
                 <div className="bk-menu" onClick={(e) => e.stopPropagation()}>
                   <button onClick={() => { setMenuFor(null); onChangeCover(b) }}><Icon name="image" size={17} /> Cambiar portada</button>
-                  {!b.cloudOnly && <button className="danger" onClick={() => { setMenuFor(null); onDelete(b) }}><Icon name="trash" size={17} /> Quitar de este dispositivo</button>}
+                  <button className="danger" onClick={() => { setMenuFor(null); onDelete(b) }}><Icon name="trash" size={17} /> Eliminar libro</button>
                 </div>
               )}
             </div>

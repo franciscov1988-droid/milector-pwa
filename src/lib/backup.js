@@ -69,7 +69,9 @@ export async function importBackup(json, onProgress) {
       await DB.putBook(existing); updated++
     } else {
       await DB.putBook({
-        id: e.id, title: e.title || 'Libro', author: e.author || '', addedAt: e.addedAt || Date.now(),
+        // restoredAt: cuenta como agregado hoy, para que un borrado anterior hecho en
+        // otro equipo no lo vuelva a quitar.
+        id: e.id, title: e.title || 'Libro', author: e.author || '', addedAt: e.addedAt || Date.now(), restoredAt: Date.now(),
         lastOpenedAt: e.lastOpenedAt || 0, progress: e.progress || null, bookmarks: e.bookmarks || []
       })
       imported++

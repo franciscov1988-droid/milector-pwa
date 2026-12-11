@@ -7,7 +7,10 @@ import * as FB from './firebase.js'
 import { makeThumbDataUrl, dataUrlToBlob } from './coverUtil.js'
 
 // Registra/actualiza un libro en la nube (sus datos + miniatura de portada, no el archivo).
-export async function uploadBook(uid, book) {
+// Con revive: true quita la marca de borrado (el libro se volvió a agregar después
+// de eliminarlo). Sin esa opción nunca se toca la marca, para que un equipo que aún
+// tenía el libro no lo "resucite" al sincronizar.
+export async function uploadBook(uid, book, { revive = false } = {}) {
   const data = {
     title: book.title || 'Libro',
     author: book.author || '',
@@ -18,6 +21,7 @@ export async function uploadBook(uid, book) {
     updatedAt: Date.now()
   }
   if (book.progress) data.progressByDevice = { [deviceId()]: book.progress }
+  if (revive) { data.deleted = false; data.deletedAt = FB.removeField() }
   try {
     const cv = await DB.getCover(book.id)
     if (cv) data.coverThumb = await makeThumbDataUrl(cv)
@@ -106,7 +110,7 @@ export function bestRemoteFor(book, cloudMap, extraRemote) {
   let best = null
   const key = titleKey(book)
   const consider = (r) => {
-    if (!r) return
+    if (!r || r.deleted) return
     const p = remoteProgressOf(r)
     if (!p) return
     const same = r.id === book.id
@@ -123,6 +127,7 @@ export function bestRemoteFor(book, cloudMap, extraRemote) {
 // Aplica un libro remoto (de Firestore) sobre el local: la posición más reciente gana,
 // marcadores por unión. Solo afecta libros que ya existen en este dispositivo.
 export async function applyRemoteBook(remote) {
+  if (!remote || remote.deleted) return false
   const local = await DB.getBook(remote.id)
   if (!local) return false
   let changed = false
@@ -174,6 +179,9 @@ export async function uploadMissing(uid, remoteIds, onProgress) {
 export async function syncAll(uid, onProgress) {
   onProgress?.('Descargando', 0, 1)
   const remotes = await FB.cloudGetAllBooks(uid)
+  const map = {}; for (const r of remotes) map[r.id] = r
+  flushPendingDeletes(uid, map)   // sin esperar: sin internet quedaría en cola
+  const del = await applyDeletions(uid, map)
   let pulled = 0
   for (const r of remotes) {
     try { if (await applyRemoteBook(r)) pulled++ } catch {}
@@ -184,5 +192,123 @@ export async function syncAll(uid, onProgress) {
     onProgress?.('Subiendo', ++i, locals.length)
     try { await uploadBook(uid, b) } catch {}
   }
-  return { remotes, pulled, localCount: locals.length }
+  return { remotes, pulled, localCount: locals.length, removed: del.removed }
+}
+
+// ---------------------------------------------------------------------------
+// Eliminar libros en todos los equipos
+//
+// Al eliminar, el documento del libro en Firestore no se borra: se deja una marca
+// (deleted + deletedAt) sin progreso, marcadores ni portada. Cada equipo, al ver la
+// marca, borra su copia local si la tenía desde ANTES de la fecha de borrado. Si
+// después vuelves a agregar el libro (o lo restauras de un respaldo), ese equipo
+// quita la marca y el libro vuelve a sincronizarse con normalidad.
+// La marca también alcanza a las copias del mismo libro (mismo título y autor).
+
+export function isDeleted(r) { return !!(r && r.deleted) }
+
+// Desde cuándo está el libro en este equipo (agregado o restaurado).
+export function localSince(b) { return Math.max(b?.addedAt || 0, b?.restoredAt || 0) }
+
+export function tombstonesOf(map) {
+  const out = []
+  for (const r of Object.values(map || {})) {
+    if (r && r.deleted) out.push({ id: r.id, key: titleKey(r), deletedAt: r.deletedAt || r.updatedAt || 0 })
+  }
+  return out
+}
+
+// Qué hacer con un libro local frente a las marcas de borrado:
+//   'delete'  → se eliminó en otro equipo después de que lo agregaste aquí
+//   'revive'  → su documento está marcado, pero lo agregaste aquí después
+//   null      → nada
+export function deletionAction(book, tombs) {
+  if (!book || !tombs?.length) return null
+  const key = titleKey(book)
+  let latest = 0, ownTomb = false
+  for (const t of tombs) {
+    const same = t.id === book.id
+    if (same || (key && t.key === key)) {
+      latest = Math.max(latest, t.deletedAt || 0)
+      if (same) ownTomb = true
+    }
+  }
+  if (!latest) return null
+  if (localSince(book) < latest) return 'delete'
+  return ownTomb ? 'revive' : null
+}
+
+// Aplica en este equipo los borrados hechos en otros. Devuelve los libros quitados.
+export async function applyDeletions(uid, map) {
+  const tombs = tombstonesOf(map)
+  const removed = [], revived = []
+  if (!tombs.length) return { removed, revived }
+  for (const b of await DB.getAllBooks()) {
+    const act = deletionAction(b, tombs)
+    if (act === 'delete') { await DB.deleteBookAll(b.id); removed.push(b) }
+    else if (act === 'revive' && uid) { try { await uploadBook(uid, b, { revive: true }); revived.push(b) } catch {} }
+  }
+  return { removed, revived }
+}
+
+// Todos los ids que pertenecen al mismo libro (el propio + copias con igual título y
+// autor), en este equipo y en la nube.
+export function sameBookIds(book, localBooks, cloudMap) {
+  const ids = new Set([book.id])
+  const key = titleKey(book)
+  if (key) {
+    for (const b of localBooks || []) if (titleKey(b) === key) ids.add(b.id)
+    for (const r of Object.values(cloudMap || {})) if (!r.deleted && titleKey(r) === key) ids.add(r.id)
+  }
+  return [...ids]
+}
+
+// Borrados pendientes de subir a la nube (sin conexión o con la sincronización
+// apagada). Se guardan en el equipo y se envían en cuanto se pueda.
+const PENDING_KEY = 'milector_pending_deletes'
+export function pendingDeletes() {
+  try { return JSON.parse(localStorage.getItem(PENDING_KEY)) || [] } catch { return [] }
+}
+function savePending(list) {
+  if (list.length) localStorage.setItem(PENDING_KEY, JSON.stringify(list))
+  else localStorage.removeItem(PENDING_KEY)
+}
+export function addPendingDelete(entry) {
+  const list = pendingDeletes().filter((e) => !(e.ids || []).some((id) => entry.ids.includes(id)))
+  list.push(entry)
+  savePending(list)
+}
+// Libros que no deben mostrarse aunque la nube aún no haya recibido el borrado.
+export function isPendingDeleted(r) {
+  const key = titleKey(r)
+  return pendingDeletes().some((e) => (e.ids || []).includes(r.id) || (key && e.key === key))
+}
+
+// Si vuelves a agregar un libro antes de que su borrado llegara a la nube, se
+// cancela ese borrado pendiente.
+export function dropPendingFor(book) {
+  const key = titleKey(book)
+  savePending(pendingDeletes().filter((e) => !((e.ids || []).includes(book.id) || (key && e.key === key))))
+}
+
+let flushing = null
+export function flushPendingDeletes(uid, cloudMap) {
+  if (!uid) return Promise.resolve(0)
+  if (flushing) return flushing
+  flushing = (async () => {
+    let done = 0
+    for (const e of pendingDeletes()) {
+      const ids = new Set(e.ids || [])
+      if (e.key) for (const r of Object.values(cloudMap || {})) if (!r.deleted && titleKey(r) === e.key) ids.add(r.id)
+      try {
+        // Con la caché persistente, la marca queda en cola aunque no haya internet;
+        // la promesa se cumple cuando la nube la confirma.
+        await Promise.all([...ids].map((id) => FB.cloudMarkDeleted(uid, id, e)))
+        savePending(pendingDeletes().filter((x) => x.deletedAt !== e.deletedAt || x.key !== e.key))
+        done++
+      } catch { /* se reintenta en la próxima sincronización */ }
+    }
+    return done
+  })().finally(() => { flushing = null })
+  return flushing
 }

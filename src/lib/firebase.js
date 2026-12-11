@@ -8,7 +8,7 @@ import {
 } from 'firebase/auth'
 import {
   getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  doc, setDoc, getDoc, getDocs, collection, onSnapshot
+  doc, setDoc, getDoc, getDocs, collection, onSnapshot, deleteField
 } from 'firebase/firestore'
 
 const CFG_KEY = 'milector_firebase_config'
@@ -101,6 +101,25 @@ export async function cloudGetBook(uid, bookId, ms = 4000) {
 export async function cloudSetBookMeta(uid, bookId, data) {
   await setDoc(bookDoc(uid, bookId), data, { merge: true })
 }
+// Marca un libro como eliminado (se queda solo una "lápida" pequeña con título y
+// autor). Así los demás equipos saben que deben borrarlo y no lo vuelven a subir.
+export async function cloudMarkDeleted(uid, bookId, { title, author, deletedAt }) {
+  await setDoc(bookDoc(uid, bookId), {
+    deleted: true,
+    deletedAt,
+    title: title || 'Libro',
+    author: author || '',
+    updatedAt: Date.now(),
+    progress: deleteField(),
+    progressByDevice: deleteField(),
+    bookmarks: deleteField(),
+    highlights: deleteField(),
+    markers: deleteField(),
+    coverThumb: deleteField()
+  }, { merge: true })
+}
+// Valor para quitar un campo al escribir con merge.
+export function removeField() { return deleteField() }
 export function watchLibrary(uid, cb) {
   const col = collection(dbfs, 'users', uid, 'books')
   return onSnapshot(col, (snap) => {
